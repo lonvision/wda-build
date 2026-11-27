@@ -16,6 +16,10 @@ on:
         description: "最低支持系统版本（iOS 15 填 15.0，iOS 16 填 16.0，iOS 17 填 17.0）"
         required: false
         default: "15.0"
+      use_device_xctest:
+        description: "不内置 XCTest，改用手机开发者镜像里的（配合 go-ios/tidevice 以 XCTest 方式启动时用；iOS 16 卡在测试计划时试这个）"
+        type: boolean
+        default: false
   push:
     branches: [main]
 
@@ -68,8 +72,11 @@ jobs:
             2>&1 | tail -100
 
       - name: 5. 打包：补 XCTest 运行库 → 清理签名并瘦身 → 改路径 → 重签 → 压 ipa
+        env:
+          USE_DEV: ${{ inputs.use_device_xctest || 'false' }}
         run: |
           set -e
+          echo "USE_DEV=$USE_DEV"
           APP=$(find "$RUNNER_TEMP/dd" -name "WebDriverAgentRunner-Runner.app" -type d | head -1)
           if [ -z "$APP" ]; then
             echo "!! 编译产物里没找到 WebDriverAgentRunner-Runner.app"
@@ -86,6 +93,10 @@ jobs:
           DEV=$(xcode-select -p)
           PLAT="$DEV/Platforms/iPhoneOS.platform/Developer"
           mkdir -p "$APP/Frameworks"
+          if [ "$USE_DEV" = "true" ]; then
+            echo "use_device_xctest：不内置 XCTest，删除 xcodebuild 自带的 XC* 框架"
+            rm -rf "$APP"/Frameworks/XC*.framework "$APP"/Frameworks/libXCTestBundleInject.dylib
+          else
           for fw in XCTest XCTAutomationSupport XCUIAutomation; do
             for base in "$PLAT/Library/Frameworks" "$PLAT/Library/PrivateFrameworks"; do
               if [ -d "$base/$fw.framework" ]; then
@@ -97,6 +108,7 @@ jobs:
           done
           cp "$PLAT/usr/lib/libXCTestBundleInject.dylib" "$APP/Frameworks/" 2>/dev/null \
             && echo "  + libXCTestBundleInject.dylib" || true
+          fi
 
           # ── 5.1b 【v4 新增】清掉 dSYM 等"带 Mach-O 但不是运行时代码"的垃圾 ──
           # 报 175 的直接元凶就是它：
@@ -149,6 +161,7 @@ jobs:
             install_name_tool -add_rpath "@executable_path/Frameworks" "$b" 2>/dev/null || true
             install_name_tool -add_rpath "@loader_path/Frameworks" "$b" 2>/dev/null || true
           }
+          if [ "$USE_DEV" != "true" ]; then
           for f in "$APP/Frameworks/"*.framework; do
             [ -d "$f" ] || continue
             nm=$(basename "$f" .framework)
@@ -159,6 +172,7 @@ jobs:
           while IFS= read -r -d '' x; do
             fix "$x/$(basename "$x" .xctest)"
           done < <(find "$APP" -name "*.xctest" -type d -print0)
+          fi
 
           echo "--- Runner 依赖库 ---"; otool -L "$BIN" | head -20
           echo "--- rpath ---";        otool -l "$BIN" | grep -A2 LC_RPATH | head -20
@@ -179,6 +193,18 @@ jobs:
           </dict>
           </plist>
           PLIST
+          if [ "$USE_DEV" = "true" ]; then
+            # 平台 App 会忽略 DYLD_FRAMEWORK_PATH，找不到镜像里的 XCTest；只保留调试权限
+            cat > "$RUNNER_TEMP/ent.plist" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>get-task-allow</key><true/>
+          </dict>
+          </plist>
+          PLIST
+          fi
 
           find "$APP/Frameworks" -name "*.framework" -maxdepth 2 -print0 2>/dev/null \
             | while IFS= read -r -d '' f; do codesign --force --sign - "$f" >/dev/null 2>&1 || true; done
