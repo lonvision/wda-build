@@ -96,6 +96,20 @@ jobs:
           if [ "$USE_DEV" = "true" ]; then
             echo "use_device_xctest：不内置 XCTest，删除 xcodebuild 自带的 XC* 框架"
             rm -rf "$APP"/Frameworks/XC*.framework "$APP"/Frameworks/libXCTestBundleInject.dylib
+            # Xcode 16 会给测试包链接 libXCTestSwiftSupport.dylib，它依赖 XCTestCore / Testing，
+            # iOS 16 及更早的开发者镜像里没有 → XCTest 报 103 加载失败。
+            # 它只是转发 XCTest，ObjC 写的 WDA 用不到它自己的符号：改成直接引用 XCTest 并删掉。
+            find "$APP" -type f -perm -u+x -print0 | while IFS= read -r -d '' b; do
+              file "$b" | grep -q "Mach-O" || continue
+              if otool -L "$b" | grep -q "libXCTestSwiftSupport"; then
+                echo "  从 libXCTestSwiftSupport 导入的符号（应为空或只有 XCTest 里的）:"
+                nm -m "$b" 2>/dev/null | grep "from libXCTestSwiftSupport" | head -20 || true
+                install_name_tool -change "@rpath/libXCTestSwiftSupport.dylib" "@rpath/XCTest.framework/XCTest" "$b"
+                echo "  已改写: $b"
+              fi
+            done
+            rm -rf "$APP"/Frameworks/libXCTestSwiftSupport.dylib "$APP"/Frameworks/Testing.framework
+            echo "--- 剩余 Frameworks ---"; ls "$APP/Frameworks" || true
           else
           for fw in XCTest XCTAutomationSupport XCUIAutomation; do
             for base in "$PLAT/Library/Frameworks" "$PLAT/Library/PrivateFrameworks"; do
